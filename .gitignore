@@ -1,0 +1,6 @@
+.local/
+*.app/
+.DS_Store
+
+.codex/
+Releases/

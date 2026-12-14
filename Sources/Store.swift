@@ -22,6 +22,8 @@ struct PendingChange {
 
 @MainActor
 final class DisplayStore: ObservableObject {
+    let lights = BrightnessCenter()
+    private var lightUpdates: AnyCancellable?
     @Published private(set) var monitors: [Monitor] = []
     @Published private(set) var error: String?
     private var disabled = [ID: Device]()
@@ -36,10 +38,96 @@ final class DisplayStore: ObservableObject {
     private let driver: DisplayDriver
     private let timeoutSeconds: TimeInterval
     var closePanel: () -> Void = {}
+    @Published private(set) var frameActive = false
+    @Published private(set) var frozen = false
+    @Published private(set) var changingMotion = false
+    private var frame: PictureFrame?
+    private var restoreOff: Device?
+
+    var canShowFrame: Bool {
+        FrameSupport.available && monitors.contains { !$0.device.builtin && $0.enabled && !$0.mirrored }
+    }
+
+    func toggleMotion() {
+        guard let frame, frameActive, !busy, !changingMotion else { return }
+        let requested = !frozen
+        changingMotion = true
+        notice = nil
+        Task { @MainActor in
+            defer { changingMotion = false }
+            do {
+                try await frame.setFrozen(requested)
+                if self.frame === frame { frozen = requested }
+            } catch {
+                if self.frame === frame { notice = "无法更改画框播放状态。\(error.localizedDescription)" }
+            }
+        }
+    }
+
+    func toggleFrame(returnToOff: Bool = false) {
+        guard !busy else { return }
+        if frameActive { endFrame(restore: true); return }
+        guard canShowFrame, let panel = monitors.first(where: { $0.device.builtin }),
+              !panel.mirrored, !driver.lidClosed() else {
+            notice = "请打开电脑上盖，并连接一台非镜像的外屏。"
+            return
+        }
+        busy = true
+        notice = nil
+        Task { @MainActor [self] in
+            defer { busy = false; screenChanged() }
+            let canvas = PictureFrame(id: panel.id)
+            do {
+                let before = try driver.read()
+                guard !before.awake.subtracting(before.mirrors).subtracting([panel.id]).isEmpty
+                else { throw DisplayError("需要一块已唤醒的独立外屏。") }
+                if !before.active.contains(panel.id) {
+                    try driver.apply(.enabled(true), panel.device)
+                    restoreOff = panel.device
+                    guard await waitFor(.enabled(true), on: panel.device) else {
+                        throw DisplayError("内屏还没有就绪，请检查上盖和显示设置。")
+                    }
+                }
+                canvas.onInvalid = { [weak self] in self?.endFrame(restore: false) }
+                try await canvas.show()
+                if returnToOff { restoreOff = panel.device }
+                frame = canvas
+                frameActive = true
+            } catch {
+                canvas.close()
+                endFrame(restore: true)
+                notice = "无法启动系统屏保。\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func checkFrame() {
+        if let frame, !frame.reconcile() { endFrame(restore: false) }
+    }
+
+    func endFrame(restore: Bool) {
+        let previous = frame
+        frame = nil
+        previous?.close()
+        frameActive = false
+        frozen = false
+        let old = restoreOff
+        restoreOff = nil
+        if restore, let panel = old, let state = try? driver.read(), state.canDisable(panel.id) {
+            do {
+                try driver.apply(.enabled(false), panel)
+                disabled[panel.id] = panel
+                watchPanel()
+            } catch { notice = "画框已关闭，内屏保持开启。\(error.localizedDescription)" }
+        }
+        reload()
+    }
 
     init(driver: DisplayDriver = DisplayDriver(), timeoutSeconds: TimeInterval = 15) {
         self.driver = driver
         self.timeoutSeconds = timeoutSeconds
+        lights.error = { [weak self] message in self?.notice = message }
+        lightUpdates = lights.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
     }
 
     func reload() {
@@ -70,13 +158,16 @@ final class DisplayStore: ObservableObject {
                                canDisable: state.canDisable(id), catalog: active ? Catalog(id) : nil)
             }
             error = nil
+            lights.refresh(monitors)
         } catch {
             self.error = error.localizedDescription
             monitors = []
+            lights.refresh([])
         }
     }
 
     func screenChanged() {
+        checkFrame()
         checkRecovery()
         if !busy || pending != nil { reload() }
     }
@@ -136,6 +227,12 @@ final class DisplayStore: ObservableObject {
 
     func request(_ change: Change, for monitor: Monitor) {
         guard !busy else { return }
+        if frameActive, case .enabled(false) = change {
+            if monitor.device.builtin { endFrame(restore: false) }
+            else if !monitors.contains(where: { !$0.device.builtin && $0.enabled && $0.id != monitor.id && !$0.mirrored }) {
+                endFrame(restore: false)
+            }
+        }
         let undo: Change?
         let description: String
         switch change {

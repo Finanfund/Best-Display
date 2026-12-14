@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.image?.isTemplate = true
             button.toolTip = "Best Display"
             button.target = self
+            button.sendAction(on: .leftMouseDown)
             button.action = #selector(togglePanel)
         }
         store.start()
@@ -57,6 +58,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(changed),
             name: NSWorkspace.screensDidWakeNotification, object: nil)
+        if CommandLine.arguments.contains("--picture-frame") {
+            store.toggleFrame(returnToOff: CommandLine.arguments.contains("--return-off"))
+        }
     }
 
     @objc private func togglePanel() {
@@ -65,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             wantsPanel = true
             store.reload()
+            store.lights.setOpen(true, monitors: store.monitors)
             NSApp.activate(ignoringOtherApps: true)
             let mouse = NSEvent.mouseLocation
             let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? item?.button?.window?.screen
@@ -76,8 +81,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // status item, panel controls and native menu clicks to us locally.
             outsideClick = NSEvent.addGlobalMonitorForEvents(
                 matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-            ) { [weak self] _ in
+            ) { [weak self] event in
                 guard let self, self.wantsPanel else { return }
+                // The system menu bar can forward this same mouse-down to
+                // the status item. Let its action own the entire click.
+                let point = NSEvent.mouseLocation
+                if event.type == .leftMouseDown, let button = self.item?.button, let window = button.window {
+                    let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
+                    if rect.insetBy(dx: -2, dy: -2).contains(point) { return }
+                    if let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }),
+                       point.y >= screen.frame.maxY - NSStatusBar.system.thickness - 2,
+                       abs(screen.frame.maxX - self.trailing - point.x) <= rect.width / 2 + 2 { return }
+                }
                 self.hidePanel()
             }
         }
@@ -89,15 +104,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.outsideClick = nil
         }
         wantsPanel = false
+        store.lights.setOpen(false, monitors: store.monitors)
         settle?.cancel()
         panel.orderOut(nil)
     }
 
     private func positionPanel() {
         let key = NSDeviceDescriptionKey("NSScreenNumber")
-        guard wantsPanel, let screen = NSScreen.screens.first(where: {
+        let candidates = NSScreen.screens.filter {
+            guard store.frameActive, let n = $0.deviceDescription[key] as? NSNumber else { return true }
+            return CGDisplayIsBuiltin(n.uint32Value) == 0
+        }
+        guard wantsPanel, let screen = candidates.first(where: {
             ($0.deviceDescription[key] as? NSNumber) == targetID
-        }) ?? NSScreen.screens.first else { return }
+        }) ?? candidates.first else { return }
         targetID = screen.deviceDescription[key] as? NSNumber
         let button = item?.button
         if let button, let window = button.window {
@@ -121,6 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func changed() {
+        store.checkFrame()
         // Screen bounds and the menu bar's new anchor can arrive on different turns.
         positionPanel()
         settle?.cancel()

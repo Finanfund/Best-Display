@@ -80,7 +80,7 @@ struct DisplayPanel: View {
             }
             Divider()
             HStack {
-                Label("退出后恢复原设置", systemImage: "arrow.uturn.backward.circle")
+                Label("退出后恢复显示布局与分辨率", systemImage: "arrow.uturn.backward.circle")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("退出") { NSApp.terminate(nil) }
@@ -108,22 +108,89 @@ struct DisplayPanel: View {
         VStack(spacing: 0) {
             ForEach(store.monitors) { monitor in
                 if monitor.id != store.monitors.first?.id { Divider().padding(.horizontal, 16) }
-                MonitorRow(monitor: monitor, duplicate: store.monitors.filter {
+                MonitorRow(monitor: monitor, inFrame: monitor.device.builtin && store.frameActive, duplicate: store.monitors.filter {
                     $0.device.name == monitor.device.name
-                }.count > 1) { store.request($0, for: monitor) }
+                }.count > 1) {
+                    if monitor.device.builtin && store.frameActive {
+                        store.endFrame(restore: false)
+                    } else {
+                        store.request($0, for: monitor)
+                    }
+                }
+                if monitor.enabled, let light = store.lights.levels[monitor.id] {
+                    BrightnessControls(device: monitor.device, light: light, center: store.lights)
+                }
+                if monitor.device.builtin && !monitor.mirrored && (store.canShowFrame || store.frameActive) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "photo.artframe").font(.system(size: 18))
+                            .foregroundStyle(store.frameActive ? Color.accentColor : Color.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("屏保画框").font(.body.weight(.medium))
+                            Text(store.frameActive ? (store.frozen ? "画面已定格 · 时钟运行中" : "仅显示系统屏保") : "跟随系统屏保和时钟设置")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if store.frameActive {
+                            Button(action: store.toggleMotion) {
+                                Label(store.frozen ? "播放" : "定格", systemImage: store.frozen ? "play.fill" : "pause.fill")
+                            }.controlSize(.small).disabled(store.changingMotion)
+                        }
+                        Toggle("屏保画框", isOn: Binding(get: { store.frameActive }, set: { value in
+                            if value != store.frameActive { store.toggleFrame() }
+                        })).toggleStyle(.switch).labelsHidden()
+                    }.padding(.horizontal, 18).padding(.bottom, 15)
+                }
             }
         }
     }
 }
 
+private struct BrightnessControls: View {
+    let device: Device
+    let light: LightReading
+    let center: BrightnessCenter
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 9) {
+                Image(systemName: "sun.max.fill").foregroundStyle(.secondary).frame(width: 18)
+                Slider(value: Binding(get: { light.level }, set: { center.adjust(device, to: $0) }),
+                       in: 0...1)
+                    .accessibilityLabel("\(device.name)亮度")
+                Text("\(Int((100 * light.level).rounded()))%")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .frame(width: 38, alignment: .trailing)
+            }
+            if let auto = light.automatic {
+                HStack(spacing: 10) {
+                    Image(systemName: "sun.max.circle").foregroundStyle(.secondary).frame(width: 18)
+                    Text("自动亮度")
+                    Spacer()
+                    Button {
+                        center.setAuto(device, enabled: true, refresh: true)
+                    } label: {
+                        Label("立即刷新", systemImage: "arrow.clockwise")
+                    }.controlSize(.small).help("重新开启自动亮度，按当前环境光调节")
+                    Toggle("自动亮度", isOn: Binding(get: { auto }, set: { center.setAuto(device, enabled: $0) }))
+                        .toggleStyle(.switch).labelsHidden()
+                }
+            }
+        }
+        .padding(.horizontal, 18).padding(.bottom, 14)
+        .disabled(center.switching.contains(device.id))
+    }
+}
+
 private struct MonitorRow: View {
     let monitor: Monitor
+    let inFrame: Bool
     let duplicate: Bool
     let action: (Change) -> Void
     private var blocked: Bool {
-        Bridge.toggle == nil || monitor.mirrored || (monitor.enabled && !monitor.canDisable)
+        if inFrame { return false }
+        return Bridge.toggle == nil || monitor.mirrored || (monitor.enabled && !monitor.canDisable)
     }
     private var note: String? {
+        if inFrame { return nil }
         if monitor.mirrored { return "镜像显示中，请先在系统设置中停止镜像。" }
         if Bridge.toggle == nil { return "此系统不支持单屏开关。" }
         if !monitor.enabled {
@@ -144,11 +211,11 @@ private struct MonitorRow: View {
                 }
                 Spacer()
                 Toggle("启用\(monitor.device.name)", isOn: Binding(
-                    get: { monitor.enabled }, set: { action(.enabled($0)) }
+                    get: { monitor.enabled && !inFrame }, set: { action(.enabled($0)) }
                 )).toggleStyle(.switch).labelsHidden().disabled(blocked)
-                    .help(monitor.enabled ? "关闭此显示器" : "启用此显示器")
+                    .help(inFrame ? "结束画框并启用内屏桌面" : monitor.enabled ? "关闭此显示器" : "启用此显示器")
             }
-            if let catalog = monitor.catalog, let current = catalog.current, !monitor.mirrored {
+            if let catalog = monitor.catalog, let current = catalog.current, !monitor.mirrored, !inFrame {
                 if #available(macOS 26, *) {
                     GlassEffectContainer(spacing: 5) { controls(catalog, current) }
                 } else {
@@ -162,6 +229,7 @@ private struct MonitorRow: View {
     }
 
     private var subtitle: String {
+        if inFrame { return "画框专用 · 开启开关可返回桌面" }
         guard monitor.enabled else { return "已关闭" }
         let role = monitor.isMain ? "主显示器" : "扩展显示器"
         let count = monitor.catalog?.sizes(hidpi: true).count ?? 0
